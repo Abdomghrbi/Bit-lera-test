@@ -5,10 +5,11 @@ export default async function handler(req, res) {
     return res.status(405).json({ message: 'Method not allowed' })
   }
 
-  const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
-  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY
-  const baseUrl = process.env.BITLIRA_BASE_URL || 'https://knziapi.bitknz.com'
-  const apiKey = process.env.BITLIRA_API_KEY
+  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim()
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim()
+  const baseUrl = (process.env.BITLIRA_BASE_URL || 'https://knziapi.bitknz.com').trim().replace(/\/+$/, '')
+  const apiKey = (process.env.BITLIRA_API_KEY || '').trim()
+  const isMock = process.env.BITLIRA_MOCK === 'true'
 
   if (!supabaseUrl || !serviceRoleKey) {
     return res.status(500).json({
@@ -18,7 +19,7 @@ export default async function handler(req, res) {
     })
   }
 
-  if (!apiKey) {
+  if (!apiKey && !isMock) {
     return res.status(500).json({ message: 'BITLIRA_API_KEY غير مضبوط على الخادم' })
   }
 
@@ -76,33 +77,45 @@ export default async function handler(req, res) {
 
     const transactionId = `bl_${wallet.telegram_id}_${Date.now()}`
 
-    const response = await fetch(`${baseUrl}/gateway/invoice`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey
-      },
-      body: JSON.stringify({
-        transactionId,
-        amount: numericAmount,
-        memo,
-        expiresIn: String(expiresIn)
-      })
-    })
-
-    const rawText = await response.text()
     let data = {}
-    try {
-      data = rawText ? JSON.parse(rawText) : {}
-    } catch {
-      data = { raw: rawText }
-    }
-
-    if (!response.ok) {
-      return res.status(response.status).json({
-        message: 'فشل إنشاء الفاتورة من Bitlira',
-        details: data
+    if (isMock) {
+      data = {
+        mock: true,
+        status: 'PENDING',
+        qr: `MOCK_QR_${transactionId}`,
+        link: `https://example.invalid/mock-pay/${transactionId}`
+      }
+    } else {
+      const response = await fetch(`${baseUrl}/gateway/invoice`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey
+        },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          transactionId,
+          amount: numericAmount,
+          memo,
+          expiresIn: String(expiresIn)
+        })
       })
+
+      const rawText = await response.text()
+      try {
+        data = rawText ? JSON.parse(rawText) : {}
+      } catch {
+        data = { raw: rawText }
+      }
+
+      if (!response.ok) {
+        const statusCode = response.status >= 400 && response.status < 600 ? response.status : 502
+        return res.status(statusCode).json({
+          message: 'فشل إنشاء الفاتورة من Bitlira',
+          upstreamStatus: response.status,
+          details: data
+        })
+      }
     }
 
     const { error: insertError } = await supabaseAdmin
@@ -132,9 +145,18 @@ export default async function handler(req, res) {
       transactionId,
       status: data.status || 'PENDING',
       qr: data.qr,
-      link: data.link
+      link: data.link,
+      mock: isMock
     })
   } catch (err) {
-    return res.status(500).json({ message: err.message || 'خطأ داخلي' })
+    console.error('invoice error:', {
+      message: err?.message,
+      code: err?.cause?.code,
+      name: err?.name
+    })
+    return res.status(500).json({
+      message: err?.message || 'خطأ داخلي',
+      code: err?.cause?.code || err?.name || null
+    })
   }
 }
