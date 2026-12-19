@@ -92,12 +92,13 @@ async function safePost(url, payload) {
     }
     return data
   } catch (e) {
-    if (e.name === 'AbortError') throw new Error('انتهت مهلة الاتصال بالخادم')
-    throw e
+    if (e.name === 'AbortError') throw new Error('انتهت مهلة الاتصال بالخادم (15s)')
+    throw new Error(`فشل الاتصال بـ ${url}: ${e.message}`)
   } finally {
     clearTimeout(timer)
   }
 }
+
 
 async function createInvoice() {
   loading.value = true
