@@ -134,9 +134,21 @@ async function syncPayments() {
   errorMsg.value = ''
   infoMsg.value = ''
   try {
-    const data = await safePost('/api/bitlira/payments', {})
-    infoMsg.value = `تمت المزامنة: ${data.synced} عملية، المؤكدة: ${data.confirmedCount}`
-    pushLog('sync', 'مزامنة المعاملات', `المؤكدة: ${data.confirmedCount}`)
+    const numericTgId = Number(telegramId.value)
+    if (!Number.isFinite(numericTgId) || numericTgId <= 0) {
+      throw new Error('telegramId غير صالح')
+    }
+
+    const data = await safePost('/api/bitlira/payments', {
+      telegramId: numericTgId
+    })
+
+    if (data.wallet?.balance_lira !== undefined) {
+      balanceLira.value = Number(data.wallet.balance_lira)
+    }
+
+    infoMsg.value = `تمت المزامنة: ${data.synced ?? 0} عملية، المؤكدة: ${data.confirmedCount ?? 0}`
+    pushLog('sync', 'مزامنة المعاملات', `المؤكدة: ${data.confirmedCount ?? 0}`)
   } catch (e) {
     errorMsg.value = e.message
     pushLog('error', 'فشل المزامنة', e.message)
