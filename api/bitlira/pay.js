@@ -1,4 +1,4 @@
-import { ensureWallet, getBitliraConfig, supabaseAdmin } from './_supabase.js'
+import { ensureWallet, getBitliraConfig, supabaseAdmin } from './supabase.js'
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
