@@ -1,7 +1,7 @@
 import { createClient } from '@supabase/supabase-js'
 
 export default async function handler(req, res) {
-  if (req.method !== 'POST') {
+  if (req.method !== 'POST' && req.method !== 'GET') {
     return res.status(405).json({ message: 'Method not allowed' })
   }
 
@@ -9,6 +9,7 @@ export default async function handler(req, res) {
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim()
   const baseUrl = (process.env.BITLIRA_BASE_URL || 'https://knziapi.bitknz.com').trim().replace(/\/+$/, '')
   const apiKey = (process.env.BITLIRA_API_KEY || '').trim()
+  const isMock = process.env.BITLIRA_MOCK === 'true'
 
   if (!supabaseUrl || !serviceRoleKey) {
     return res.status(500).json({
@@ -18,35 +19,24 @@ export default async function handler(req, res) {
     })
   }
 
-  if (!apiKey) {
+  if (!apiKey && !isMock) {
     return res.status(500).json({ message: 'BITLIRA_API_KEY غير مضبوط على الخادم' })
   }
 
   try {
-    const {
-      telegramId,
-      username = null,
-      firstName = null,
-      amount,
-      memo = 'شحن تجريبي',
-      expiresIn = '15'
-    } = req.body || {}
-
-    const numericTgId = Number(telegramId)
-    const numericAmount = Number(amount)
+    const source = req.method === 'GET' ? (req.query || {}) : (req.body || {})
+    const rawTgId = source.telegramId ?? source.telegram_id
+    const numericTgId = Number(rawTgId)
 
     if (!Number.isFinite(numericTgId) || numericTgId <= 0) {
       return res.status(400).json({ message: 'telegramId غير صالح' })
-    }
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return res.status(400).json({ message: 'المبلغ يجب أن يكون أكبر من صفر' })
     }
 
     const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey, {
       auth: { autoRefreshToken: false, persistSession: false }
     })
 
-    let { data: wallet, error: walletErr } = await supabaseAdmin
+    const { data: wallet, error: walletErr } = await supabaseAdmin
       .from('wallets')
       .select('*')
       .eq('telegram_id', numericTgId)
@@ -57,94 +47,124 @@ export default async function handler(req, res) {
     }
 
     if (!wallet) {
-      const { data: created, error: createErr } = await supabaseAdmin
-        .from('wallets')
-        .insert({
-          telegram_id: numericTgId,
-          username,
-          first_name: firstName,
-          balance_lira: 0
-        })
-        .select('*')
-        .single()
-
-      if (createErr) {
-        return res.status(500).json({ message: 'خطأ في إنشاء المحفظة', details: createErr.message })
-      }
-      wallet = created
+      return res.status(404).json({ message: 'المحفظة غير موجودة' })
     }
 
-    const transactionId = `bl_${wallet.telegram_id}_${Date.now()}`
-
-    const response = await fetch(`${baseUrl}/gateway/invoice`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey
-      },
-      signal: AbortSignal.timeout(8000),
-      body: JSON.stringify({
-        transactionId,
-        amount: numericAmount,
-        memo,
-        expiresIn: String(expiresIn)
-      })
-    })
-
-    const rawText = await response.text()
-    let data = {}
-    try {
-      data = rawText ? JSON.parse(rawText) : {}
-    } catch {
-      data = { raw: rawText }
-    }
-
-    if (!response.ok) {
-      const statusCode = response.status >= 400 && response.status < 600 ? response.status : 502
-      return res.status(statusCode).json({
-        message: 'فشل إنشاء الفاتورة من Bitlira',
-        upstreamStatus: response.status,
-        details: data
-      })
-    }
-
-    const { error: insertError } = await supabaseAdmin
+    const { data: pendingTxs, error: txErr } = await supabaseAdmin
       .from('bitlira_transactions')
-      .insert({
-        wallet_id: wallet.id,
-        transaction_id: transactionId,
-        type: 'deposit',
-        amount: numericAmount,
-        status: data.status || 'PENDING',
-        memo,
-        qr: data.qr || null,
-        link: data.link || null,
-        credited: false,
-        raw_response: data
+      .select('*')
+      .eq('wallet_id', wallet.id)
+      .eq('type', 'deposit')
+      .eq('credited', false)
+      .order('created_at', { ascending: false })
+      .limit(50)
+
+    if (txErr) {
+      return res.status(500).json({ message: 'خطأ في قراءة المعاملات', details: txErr.message })
+    }
+
+    let paymentsList = []
+    if (isMock) {
+      paymentsList = (pendingTxs || []).map((tx) => ({
+        transactionId: tx.transaction_id,
+        status: 'SUCCESS',
+        mock: true
+      }))
+    } else {
+      const response = await fetch(`${baseUrl}/gateway/payments`, {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey
+        },
+        signal: AbortSignal.timeout(8000)
       })
 
-    if (insertError) {
-      return res.status(500).json({
-        message: 'تعذر حفظ الفاتورة في قاعدة البيانات',
-        details: insertError.message
-      })
+      const rawText = await response.text()
+      let data = {}
+      try {
+        data = rawText ? JSON.parse(rawText) : {}
+      } catch {
+        data = { raw: rawText }
+      }
+
+      if (!response.ok) {
+        const statusCode = response.status >= 400 && response.status < 600 ? response.status : 502
+        return res.status(statusCode).json({
+          message: 'فشل جلب المدفوعات من Bitlira',
+          upstreamStatus: response.status,
+          details: data
+        })
+      }
+
+      paymentsList = Array.isArray(data)
+        ? data
+        : Array.isArray(data.payments)
+          ? data.payments
+          : Array.isArray(data.data)
+            ? data.data
+            : []
     }
+
+    const statusByTxId = new Map()
+    for (const item of paymentsList) {
+      const txId = item?.transactionId || item?.transaction_id || item?.id
+      if (txId) {
+        statusByTxId.set(String(txId), String(item?.status || 'PENDING').toUpperCase())
+      }
+    }
+
+    let synced = 0
+    let confirmedCount = 0
+
+    for (const tx of pendingTxs || []) {
+      const remoteStatus = statusByTxId.get(String(tx.transaction_id))
+      if (!remoteStatus) continue
+
+      synced += 1
+
+      if (remoteStatus === 'SUCCESS' || remoteStatus === 'PAID' || remoteStatus === 'COMPLETED') {
+        const { error: rpcErr } = await supabaseAdmin.rpc('confirm_bitlira_deposit', {
+          p_transaction_id: tx.transaction_id,
+          p_raw_response: { syncedFrom: isMock ? 'mock' : 'gateway', status: remoteStatus }
+        })
+
+        if (!rpcErr) {
+          confirmedCount += 1
+        } else {
+          await supabaseAdmin
+            .from('bitlira_transactions')
+            .update({ status: remoteStatus })
+            .eq('id', tx.id)
+        }
+      } else if (remoteStatus !== tx.status) {
+        await supabaseAdmin
+          .from('bitlira_transactions')
+          .update({ status: remoteStatus })
+          .eq('id', tx.id)
+      }
+    }
+
+    const { data: updatedWallet } = await supabaseAdmin
+      .from('wallets')
+      .select('*')
+      .eq('id', wallet.id)
+      .single()
 
     return res.status(200).json({
-      wallet,
-      transactionId,
-      status: data.status || 'PENDING',
-      qr: data.qr,
-      link: data.link
+      wallet: updatedWallet || wallet,
+      synced,
+      confirmedCount,
+      mock: isMock
     })
   } catch (err) {
-    console.error('invoice error:', {
+    console.error('payments sync error:', {
       message: err?.message,
       code: err?.cause?.code,
       name: err?.name
     })
     return res.status(500).json({
-      message: err?.message || 'خطأ داخلي',
+      message: err?.message || 'خطأ داخلي في المزامنة',
       code: err?.cause?.code || err?.name || null
     })
   }
